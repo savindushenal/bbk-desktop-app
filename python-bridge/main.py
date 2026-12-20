@@ -18,18 +18,38 @@ from fingerprint_service import FingerprintService
 from doorlock_service import DoorLockService
 from websocket_manager import WebSocketManager
 
-# Create logs directory if it doesn't exist
+# Create logs directory (absolute when frozen so EXE never crashes on cwd)
 import os
-os.makedirs('logs', exist_ok=True)
 
-# Configure logging
+def _app_base_dir() -> Path:
+    if getattr(sys, 'frozen', False):
+        # EXE lives in python-bridge/; app root is parent
+        return Path(sys.executable).resolve().parent.parent
+    return Path(__file__).resolve().parent.parent
+
+def _bridge_dir() -> Path:
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+_logs_dir = _bridge_dir() / 'logs'
+os.makedirs(_logs_dir, exist_ok=True)
+
+# Configure logging — avoid StreamHandler when frozen (noconsole EXE has no stdout)
+_log_handlers = [
+    logging.FileHandler(_logs_dir / 'python-bridge.log', encoding='utf-8'),
+]
+if not getattr(sys, 'frozen', False) or sys.stdout is not None:
+    try:
+        _log_handlers.append(logging.StreamHandler())
+    except Exception:
+        pass
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('logs/python-bridge.log', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
+    handlers=_log_handlers,
+    force=True,
 )
 logger = logging.getLogger(__name__)
 
@@ -37,109 +57,224 @@ logger = logging.getLogger(__name__)
 fingerprint_service: Optional[FingerprintService] = None
 doorlock_service: Optional[DoorLockService] = None
 ws_manager: WebSocketManager = WebSocketManager()
+_app_config: Optional[Dict] = None
 
 # WebSocket connection tracking
 mirror_connections = set()
 attendance_connections = set()
 
 
-# Load configuration
 def load_config():
     """Load configuration from config.json"""
-    # When running as PyInstaller executable, look in same directory
     if getattr(sys, 'frozen', False):
-        # Running as compiled executable
-        exe_dir = Path(sys.executable).parent
-        config_path = exe_dir.parent / "config.json"  # Go up one level from python-bridge/
+        config_path = Path(sys.executable).resolve().parent.parent / "config.json"
         logger.info(f"[Frozen] Looking for config at: {config_path}")
     else:
-        # Running as script
-        config_path = Path(__file__).parent.parent / "config.json"
+        config_path = Path(__file__).resolve().parent.parent / "config.json"
         logger.info(f"[Script] Looking for config at: {config_path}")
     
     if config_path.exists():
-        logger.info(f"✅ Config file found: {config_path}")
-        with open(config_path, 'r') as f:
+        logger.info(f"Config file found: {config_path}")
+        with open(config_path, 'r', encoding='utf-8') as f:
             return json.load(f)
-    else:
-        logger.warning(f"⚠️ Config file not found: {config_path}")
+    logger.warning(f"Config file not found: {config_path}")
     return None
+
+
+def _hardware_status_payload() -> Dict:
+    """Safe status snapshot for health / UI (never throws)."""
+    fp_connected = False
+    fp_info = None
+    door_connected = False
+    door_port = None
+    try:
+        if fingerprint_service:
+            fp_connected = bool(fingerprint_service.is_connected())
+            if fp_connected:
+                try:
+                    fp_info = fingerprint_service.get_device_info()
+                except Exception as e:
+                    fp_info = {"error": str(e)}
+    except Exception:
+        pass
+    try:
+        if doorlock_service:
+            door_connected = bool(doorlock_service.is_connected())
+            door_port = doorlock_service.port
+    except Exception:
+        pass
+    return {
+        "fingerprint": {
+            "connected": fp_connected,
+            "device_info": fp_info,
+            "ip": getattr(fingerprint_service, "ip", None) if fingerprint_service else None,
+        },
+        "doorlock": {
+            "connected": door_connected,
+            "port": door_port,
+        },
+    }
+
+
+async def _broadcast_hardware_status(extra: Optional[Dict] = None):
+    payload = {
+        "type": "hardware_status",
+        **_hardware_status_payload(),
+    }
+    if extra:
+        payload.update(extra)
+    try:
+        await ws_manager.broadcast(payload)
+    except Exception as e:
+        logger.warning(f"Could not broadcast hardware_status: {e}")
+
+
+async def init_or_retry_hardware(reason: str = "startup") -> Dict:
+    """
+    Connect fingerprint + door lock. Failures are non-fatal.
+    Safe to call repeatedly from the Try Again button.
+    """
+    global fingerprint_service, doorlock_service, _app_config
+
+    config = _app_config if _app_config is not None else load_config()
+    _app_config = config
+    result = {
+        "success": True,
+        "reason": reason,
+        "fingerprint": {"connected": False, "error": None},
+        "doorlock": {"connected": False, "error": None},
+    }
+
+    # --- Door lock (optional) ---
+    try:
+        doorlock_port = "COM7"
+        doorlock_baudrate = 9600
+        if config and "hardware" in config and "doorlock" in config["hardware"]:
+            doorlock_port = config["hardware"]["doorlock"].get("port", "COM7")
+            doorlock_baudrate = config["hardware"]["doorlock"].get("baudrate", 9600)
+
+        # Tear down previous attempt
+        if doorlock_service:
+            try:
+                doorlock_service.disconnect()
+            except Exception:
+                pass
+            doorlock_service = None
+
+        logger.info(f"[{reason}] Door lock: trying {doorlock_port} @ {doorlock_baudrate}")
+        svc = DoorLockService(port=doorlock_port, baudrate=doorlock_baudrate)
+        if svc.connect():
+            doorlock_service = svc
+            result["doorlock"]["connected"] = True
+            logger.info(f"[{reason}] Door lock connected on {doorlock_port}")
+        else:
+            result["doorlock"]["error"] = f"Could not open {doorlock_port}"
+            logger.warning(f"[{reason}] Door lock not available on {doorlock_port} — continuing")
+    except Exception as e:
+        result["doorlock"]["error"] = str(e)
+        doorlock_service = None
+        logger.warning(f"[{reason}] Door lock failed (non-fatal): {e}")
+
+    # --- Fingerprint (optional) ---
+    try:
+        fingerprint_ip = "192.168.1.201"
+        fingerprint_port = 4370
+        fingerprint_timeout = 5  # FitTrackPro gym uses timeout=5
+        force_udp = False
+        if config and "hardware" in config and "fingerprint" in config["hardware"]:
+            fingerprint_ip = str(config["hardware"]["fingerprint"].get("ip", fingerprint_ip)).strip()
+            fingerprint_port = int(config["hardware"]["fingerprint"].get("port", fingerprint_port) or 4370)
+            fingerprint_timeout = int(
+                config["hardware"]["fingerprint"].get("timeout", fingerprint_timeout) or fingerprint_timeout
+            )
+            force_udp = bool(config["hardware"]["fingerprint"].get("force_udp", False))
+            # Keep close to FitTrackPro (5); allow up to 15 if configured
+            fingerprint_timeout = max(5, min(fingerprint_timeout, 15))
+
+        if fingerprint_service:
+            try:
+                await fingerprint_service.stop_capture()
+            except Exception:
+                pass
+            try:
+                fingerprint_service.disconnect()
+            except Exception:
+                pass
+            fingerprint_service = None
+
+        logger.info(
+            f"[{reason}] Fingerprint: trying {fingerprint_ip}:{fingerprint_port} "
+            f"(timeout={fingerprint_timeout}s, force_udp={force_udp}) [FitTrackPro-compatible]"
+        )
+        loop = asyncio.get_event_loop()
+        svc = FingerprintService(
+            ip=fingerprint_ip,
+            port=fingerprint_port,
+            timeout=fingerprint_timeout,
+            ws_manager=ws_manager,
+            force_udp=force_udp,
+            ommit_ping=True,
+        )
+        connected = await loop.run_in_executor(None, svc.connect)
+        if connected:
+            fingerprint_service = svc
+            result["fingerprint"]["connected"] = True
+            asyncio.create_task(fingerprint_service.start_live_capture())
+            logger.info(f"[{reason}] Fingerprint connected")
+        else:
+            result["fingerprint"]["error"] = f"Could not connect to {fingerprint_ip}:{fingerprint_port}"
+            logger.warning(f"[{reason}] Fingerprint not connected — continuing")
+    except Exception as e:
+        result["fingerprint"]["error"] = str(e)
+        fingerprint_service = None
+        logger.warning(f"[{reason}] Fingerprint failed (non-fatal): {e}")
+
+    result["success"] = True  # bridge itself is fine even if hardware offline
+    await _broadcast_hardware_status({"reason": reason, "retry_result": result})
+    return result
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifecycle manager"""
-    global fingerprint_service, doorlock_service
-    
-    # Startup
+    """Application lifecycle — server starts immediately; hardware connects in background."""
+    global _app_config
+
     logger.info("Starting Python Hardware Bridge...")
-    
-    # Load config
-    config = load_config()
-    
+    _app_config = load_config()
+
+    # Connect hardware AFTER the server is accepting requests (non-blocking for /health)
+    async def _bg_connect():
+        await asyncio.sleep(0.2)
+        try:
+            await init_or_retry_hardware("startup")
+            logger.info("[STARTED] Python Bridge ready (hardware optional)")
+        except Exception as e:
+            logger.error(f"Background hardware init error (non-fatal): {e}")
+
+    bg_task = asyncio.create_task(_bg_connect())
+
     try:
-        # Initialize door lock service (optional)
-        try:
-            doorlock_port = "COM7"  # default
-            doorlock_baudrate = 9600  # default
-            if config and "hardware" in config and "doorlock" in config["hardware"]:
-                doorlock_port = config["hardware"]["doorlock"].get("port", "COM7")
-                doorlock_baudrate = config["hardware"]["doorlock"].get("baudrate", 9600)
-            
-            logger.info(f"Initializing door lock on {doorlock_port} @ {doorlock_baudrate} baud")
-            doorlock_service = DoorLockService(port=doorlock_port, baudrate=doorlock_baudrate)
-            if doorlock_service.connect():
-                logger.info("[OK] Door lock service initialized")
-            else:
-                logger.warning("[WARN] Door lock not available - continuing without it")
-                doorlock_service = None
-        except Exception as e:
-            logger.warning(f"[WARN] Door lock not available: {e}")
-            doorlock_service = None
-        
-        # Initialize fingerprint service (optional)
-        try:
-            fingerprint_ip = "192.168.1.201"  # default
-            fingerprint_port = 4370  # default
-            if config and "hardware" in config and "fingerprint" in config["hardware"]:
-                fingerprint_ip = config["hardware"]["fingerprint"].get("ip", "192.168.1.201")
-                fingerprint_port = config["hardware"]["fingerprint"].get("port", 4370)
-            
-            logger.info(f"Initializing fingerprint device at {fingerprint_ip}:{fingerprint_port}")
-            fingerprint_service = FingerprintService(ip=fingerprint_ip, port=fingerprint_port, ws_manager=ws_manager)
-            if fingerprint_service.connect():
-                logger.info("[OK] Fingerprint service initialized")
-                # Start live capture automatically
-                asyncio.create_task(fingerprint_service.start_live_capture())
-                logger.info("[OK] Live capture started automatically")
-            else:
-                logger.warning("[WARN] Fingerprint device not connected")
-                fingerprint_service = None
-        except Exception as e:
-            logger.warning(f"[WARN] Fingerprint service not available: {e}")
-            fingerprint_service = None
-        
-        logger.info("[STARTED] Python Bridge started (hardware optional mode)")
-        
-        yield
-        
-    except Exception as e:
-        logger.error(f"Failed to initialize services: {e}")
-        # Continue anyway - hardware is optional
         yield
     finally:
-        # Shutdown
         logger.info("Shutting down services...")
-        if fingerprint_service:
-            fingerprint_service.disconnect()
-        if doorlock_service:
-            doorlock_service.disconnect()
+        bg_task.cancel()
+        try:
+            if fingerprint_service:
+                fingerprint_service.disconnect()
+        except Exception:
+            pass
+        try:
+            if doorlock_service:
+                doorlock_service.disconnect()
+        except Exception:
+            pass
         logger.info("Services stopped")
 
 
 # Create FastAPI app
 app = FastAPI(
     title="BBK Hardware Bridge",
-    version="1.0.0",
+    version="1.0.4",
     lifespan=lifespan
 )
 
@@ -164,22 +299,26 @@ async def options_handler(full_path: str):
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint"""
+    """Health check endpoint — always 200 if the bridge process is up."""
     return {
         "status": "healthy",
-        "version": "1.0.0",
+        "version": "1.0.4",
         "timestamp": datetime.now().isoformat(),
-        "services": {
-            "fingerprint": {
-                "connected": fingerprint_service.is_connected() if fingerprint_service else False,
-                "device_info": fingerprint_service.get_device_info() if fingerprint_service else None
-            },
-            "doorlock": {
-                "connected": doorlock_service.is_connected() if doorlock_service else False,
-                "port": doorlock_service.port if doorlock_service else None
-            }
-        }
+        "services": _hardware_status_payload(),
     }
+
+
+@app.post("/hardware/retry")
+async def hardware_retry():
+    """Try connecting fingerprint + door lock again (used by Try Again button)."""
+    result = await init_or_retry_hardware("retry")
+    return result
+
+
+@app.get("/hardware/status")
+async def hardware_status():
+    """Current hardware connection status."""
+    return {"success": True, **_hardware_status_payload()}
 
 
 # ==================== WebSocket Endpoint ====================
@@ -216,10 +355,32 @@ async def handle_electron_command(message: Dict, websocket: WebSocket):
     payload = message.get("payload", {})
     request_id = message.get("request_id")
     
+    async def _send_response(result: Dict):
+        try:
+            await websocket.send_json({
+                "type": "response",
+                "request_id": request_id,
+                "data": result
+            })
+        except Exception as send_err:
+            logger.error(f"Failed to send WS response for {command}: {send_err}")
+
     try:
+        # Enroll blocks on the device for up to ~2 minutes. Run it as a task so
+        # the WebSocket receive loop stays alive (other commands + heartbeats).
         if command == "enroll_fingerprint":
-            result = await enroll_fingerprint_command(payload)
-        elif command == "get_users":
+            async def _enroll_and_reply():
+                try:
+                    result = await enroll_fingerprint_command(payload)
+                except Exception as e:
+                    logger.error(f"enroll_fingerprint task error: {e}")
+                    result = {"success": False, "error": str(e)}
+                await _send_response(result)
+
+            asyncio.create_task(_enroll_and_reply())
+            return
+
+        if command == "get_users":
             result = await get_users_command()
         elif command == "delete_user":
             result = await delete_user_command(payload)
@@ -227,39 +388,41 @@ async def handle_electron_command(message: Dict, websocket: WebSocket):
             result = await sync_user_command(payload)
         elif command == "reconnect_device":
             result = await reconnect_device_command()
+        elif command == "retry_hardware":
+            result = await init_or_retry_hardware("retry")
         elif command == "open_door":
             result = await open_door_command(payload)
         else:
             result = {"success": False, "error": "Unknown command"}
         
-        # Send response back to Electron
-        await websocket.send_json({
-            "type": "response",
-            "request_id": request_id,
-            "data": result
-        })
+        await _send_response(result)
         
     except Exception as e:
-        await websocket.send_json({
-            "type": "response",
-            "request_id": request_id,
-            "data": {"success": False, "error": str(e)}
-        })
+        await _send_response({"success": False, "error": str(e)})
 
 
 # ==================== Fingerprint Endpoints ====================
 
 @app.post("/fingerprint/connect")
 async def connect_fingerprint(ip: str = "192.168.1.201", port: int = 4370):
-    """Connect to fingerprint device"""
+    """Connect to fingerprint device (creates service if needed)."""
+    global fingerprint_service, _app_config
     try:
-        fingerprint_service.ip = ip
-        fingerprint_service.port = port
-        fingerprint_service.connect()
+        if _app_config is None:
+            _app_config = load_config() or {}
+        if "hardware" not in _app_config:
+            _app_config["hardware"] = {}
+        if "fingerprint" not in _app_config["hardware"]:
+            _app_config["hardware"]["fingerprint"] = {}
+        _app_config["hardware"]["fingerprint"]["ip"] = ip
+        _app_config["hardware"]["fingerprint"]["port"] = port
+
+        result = await init_or_retry_hardware("api_connect")
         return {
-            "success": True,
-            "message": "Connected to fingerprint device",
-            "device_info": fingerprint_service.get_device_info()
+            "success": result["fingerprint"]["connected"],
+            "message": "Connected" if result["fingerprint"]["connected"] else "Not connected",
+            "error": result["fingerprint"].get("error"),
+            "services": _hardware_status_payload(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -269,22 +432,30 @@ async def connect_fingerprint(ip: str = "192.168.1.201", port: int = 4370):
 async def disconnect_fingerprint():
     """Disconnect from fingerprint device"""
     try:
-        fingerprint_service.disconnect()
+        if fingerprint_service:
+            fingerprint_service.disconnect()
         return {"success": True, "message": "Disconnected from fingerprint device"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/fingerprint/enroll")
-async def enroll_fingerprint(user_id: int, finger_id: int = 1):
+async def enroll_fingerprint(user_id: int, name: str = "", finger_id: int = 0, replace: int = 0):
     """
-    Enroll a new fingerprint
-    user_id: Unique member ID
-    finger_id: Finger slot (1-10)
+    Enroll or update fingerprint on device.
+    replace=1 deletes existing device user first (Update Fingerprint).
     """
     try:
-        result = await fingerprint_service.enroll_user(user_id, finger_id)
+        if not fingerprint_service:
+            await init_or_retry_hardware("pre_enroll")
+        if not fingerprint_service:
+            raise HTTPException(status_code=503, detail="Fingerprint service not available")
+        result = await fingerprint_service.enroll_user(
+            user_id, name, finger_id, replace=bool(replace)
+        )
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -456,18 +627,32 @@ async def door_status():
 
 async def enroll_fingerprint_command(payload: Dict):
     """Handle enrollment command from Electron"""
+    global fingerprint_service
     user_id = payload.get("user_id")
-    finger_id = payload.get("finger_id", 1)
+    name = payload.get("name", "")
+    finger_id = payload.get("finger_id", 0)
+    replace = bool(payload.get("replace", False))
     
     if not user_id:
         return {"success": False, "error": "user_id is required"}
+
+    # Ensure service exists; enroll_user opens its own fresh ZK session
+    if not fingerprint_service:
+        await init_or_retry_hardware("pre_enroll")
+    if not fingerprint_service:
+        return {
+            "success": False,
+            "error": "Fingerprint device not connected. Use Hardware → Try Again after the device is online."
+        }
     
-    result = await fingerprint_service.enroll_user(user_id, finger_id)
+    result = await fingerprint_service.enroll_user(user_id, name, finger_id, replace=replace)
     return result
 
 
 async def get_users_command():
     """Handle get users command"""
+    if not fingerprint_service or not fingerprint_service.is_connected():
+        return {"success": False, "error": "Fingerprint device not connected", "users": []}
     users = fingerprint_service.get_users()
     return {
         "success": True,
@@ -493,11 +678,11 @@ async def sync_user_command(payload: Dict):
 
 
 async def reconnect_device_command():
-    """Handle device reconnection"""
+    """Reconnect fingerprint + door (safe when previously offline)."""
     try:
-        fingerprint_service.reconnect()
-        return {"success": True, "message": "Device reconnected"}
+        return await init_or_retry_hardware("reconnect")
     except Exception as e:
+        logger.error(f"reconnect_device_command error: {e}")
         return {"success": False, "error": str(e)}
 
 
@@ -605,6 +790,8 @@ async def get_gym_config():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     import uvicorn
     
     # Use simple logging config to avoid stdout.isatty() errors in frozen EXE

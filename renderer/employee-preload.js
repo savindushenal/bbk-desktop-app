@@ -8,8 +8,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 // Expose hardware API to renderer
 contextBridge.exposeInMainWorld('hardware', {
   // Fingerprint operations
-  enrollFingerprint: (userId, fingerId = 1) => 
-    ipcRenderer.invoke('enroll-fingerprint', { user_id: userId, finger_id: fingerId }),
+  enrollFingerprint: (userId, name = '', fingerId = 0, options = {}) => 
+    ipcRenderer.invoke('enroll-fingerprint', {
+      user_id: userId,
+      name,
+      finger_id: fingerId,
+      replace: !!(options && options.replace),
+    }),
+
+  deleteUser: (userId) =>
+    ipcRenderer.invoke('delete-fingerprint-user', { user_id: userId }),
   
   // Door lock operations
   openDoor: (duration = 5) => 

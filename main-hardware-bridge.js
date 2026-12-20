@@ -3,7 +3,7 @@
  * Electron app that connects hardware devices with cloud dashboard
  */
 
-const { app, BrowserWindow, Menu, ipcMain, screen, Notification } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, Notification, dialog, shell } = require('electron');
 const path = require('path');
 const { spawn, exec } = require('child_process');
 const WebSocket = require('ws');
@@ -13,18 +13,102 @@ const net = require('net');
 const https = require('https');
 const http = require('http');
 
-// Cloudflared is optional - only needed for cloud tunnel
-let Tunnel;
-try {
-  const cloudflared = require('cloudflared');
-  Tunnel = cloudflared.Tunnel;
-} catch (e) {
-  log.warn('Cloudflared not installed - tunnel feature disabled');
-  Tunnel = null;
+// Read-only files shipped with the app (bridge EXE, default config)
+const BUNDLED_DIR = app.isPackaged ? process.resourcesPath : __dirname;
+
+// Editable config.json, logs and TUNNEL_URL.txt live next to the EXE when packaged
+function resolveDataDir() {
+  if (!app.isPackaged) return __dirname;
+  const exeDir = process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(process.execPath);
+  try {
+    fs.mkdirSync(path.join(exeDir, 'logs'), { recursive: true });
+    fs.accessSync(exeDir, fs.constants.W_OK);
+    return exeDir;
+  } catch (e) {
+    return app.getPath('userData');
+  }
+}
+const DATA_DIR = resolveDataDir();
+
+if (app.isPackaged && !process.env.CLOUDFLARED_BIN) {
+  // Binaries cannot be spawned from inside app.asar
+  process.env.CLOUDFLARED_BIN = path.join(
+    process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'cloudflared', 'bin', 'cloudflared.exe'
+  );
 }
 
+// Cloudflared is optional - only needed for cloud tunnel
+let Tunnel = null;
+function loadCloudflared() {
+  try {
+    const cloudflared = require('cloudflared');
+    Tunnel = cloudflared.Tunnel;
+    return true;
+  } catch (e) {
+    log.warn('Cloudflared not installed - tunnel feature disabled');
+    Tunnel = null;
+    return false;
+  }
+}
+loadCloudflared();
+
+// #region agent log
+const AGENT_DEBUG_INGEST = 'http://127.0.0.1:7318/ingest/f1d93188-89af-4d6b-a228-e7bfdac3e8c5';
+function agentLog(hypothesisId, location, message, data = {}) {
+  try {
+    fetch(AGENT_DEBUG_INGEST, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Debug-Session-Id': 'cf4281' },
+      body: JSON.stringify({
+        sessionId: 'cf4281',
+        hypothesisId,
+        location,
+        message,
+        data,
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+  } catch (_) { /* ignore */ }
+}
+let captureWatchdogTimer = null;
+let _lastCaptureRestartAt = 0;
+function startCaptureWatchdog() {
+  if (captureWatchdogTimer) return;
+  const port = () => (config.python_bridge && config.python_bridge.port) || 8000;
+  captureWatchdogTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port()}/fingerprint/capture/status`, { timeout: 4000 });
+      const body = await res.json().catch(() => ({}));
+      agentLog('A', 'main-hardware-bridge.js:captureWatchdog', 'capture status poll', {
+        httpOk: !!res.ok,
+        is_capturing: body.is_capturing,
+        is_connected: body.is_connected,
+        success: body.success,
+      });
+      // Connected but not capturing = dead capture loop (restart so enroll/attendance keep working)
+      if (body.is_connected && body.is_capturing === false) {
+        agentLog('A', 'main-hardware-bridge.js:captureWatchdog', 'CONNECTED_BUT_NOT_CAPTURING', body);
+        const now = Date.now();
+        if (now - _lastCaptureRestartAt > 15000) {
+          _lastCaptureRestartAt = now;
+          log.warn('Capture watchdog: restarting live capture...');
+          fetch(`http://127.0.0.1:${port()}/fingerprint/capture/start`, { method: 'POST' })
+            .then(r => r.json().catch(() => ({})))
+            .then(data => log.info('Capture watchdog restart result:', data))
+            .catch(err => log.error('Capture watchdog restart failed:', err));
+        }
+      }
+    } catch (err) {
+      agentLog('A', 'main-hardware-bridge.js:captureWatchdog', 'capture status poll failed', {
+        error: String(err && err.message ? err.message : err),
+      });
+    }
+  }, 20000);
+}
+// #endregion
+
 // Configure logging
-log.transports.file.resolvePathFn = () => path.join(__dirname, 'logs', 'electron.log');
+log.transports.file.resolvePathFn = () => path.join(DATA_DIR, 'logs', 'electron.log');
 log.info('BBK Hardware Bridge starting...');
 
 // Windows
@@ -33,6 +117,8 @@ let memberWindow = null;
 
 // Python bridge
 let pythonProcess = null;
+let isQuitting = false;
+let cleanupDone = false;
 let pythonWs = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 10;
@@ -47,32 +133,54 @@ let config = {};
 // Event queue for offline mode
 const eventQueue = [];
 
+// Per-user scan cooldown to prevent duplicate attendance records
+// Tracks: user_id (string) -> last processed timestamp (ms)
+const recentScans = new Map();
+const SCAN_COOLDOWN_MS = 5000; // 5 seconds between scans per user
+
 /**
  * Simple fetch wrapper using native http/https
  */
-function fetch(url) {
+function fetch(url, options = {}) {
   return new Promise((resolve, reject) => {
-    const protocol = url.startsWith('https') ? https : http;
-    
-    protocol.get(url, (res) => {
-      let data = '';
-      
-      res.on('data', (chunk) => {
-        data += chunk;
-      });
-      
-      res.on('end', () => {
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          status: res.statusCode,
-          statusText: res.statusMessage,
-          json: () => Promise.resolve(JSON.parse(data)),
-          text: () => Promise.resolve(data)
+    const method = (options.method || 'GET').toUpperCase();
+    const urlObj = new URL(url);
+    const protocol = urlObj.protocol === 'https:' ? https : http;
+    const req = protocol.request(
+      {
+        hostname: urlObj.hostname,
+        port: urlObj.port,
+        path: urlObj.pathname + urlObj.search,
+        method,
+        headers: options.headers || {},
+        timeout: options.timeout || 15000
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            statusText: res.statusMessage,
+            json: () => {
+              try { return Promise.resolve(JSON.parse(data || '{}')); }
+              catch (e) { return Promise.reject(e); }
+            },
+            text: () => Promise.resolve(data)
+          });
         });
-      });
-    }).on('error', (err) => {
-      reject(err);
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Request timeout'));
     });
+    if (options.body) {
+      req.write(options.body);
+    }
+    req.end();
   });
 }
 
@@ -81,10 +189,24 @@ function fetch(url) {
  */
 function loadConfig() {
   try {
-    const configPath = path.join(__dirname, 'config.json');
-    const configData = fs.readFileSync(configPath, 'utf8');
+    const configPath = path.join(DATA_DIR, 'config.json');
+    const bundledConfigPath = path.join(BUNDLED_DIR, 'config.json');
+    if (app.isPackaged && !fs.existsSync(configPath)) {
+      fs.copyFileSync(bundledConfigPath, configPath);
+      log.info(`Created editable config at ${configPath}`);
+    }
+    // Notepad may save with a UTF-8 BOM, which both JSON.parse and the bridge reject
+    const configData = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
     config = JSON.parse(configData);
-    log.info('Configuration loaded successfully');
+    // The bridge EXE reads config.json from the folder above python-bridge/
+    if (app.isPackaged && configPath !== bundledConfigPath) {
+      try {
+        fs.writeFileSync(bundledConfigPath, configData);
+      } catch (e) {
+        log.warn(`Could not pass config to bridge (${bundledConfigPath}): ${e.message}`);
+      }
+    }
+    log.info(`Configuration loaded from ${configPath}`);
     return config;
   } catch (error) {
     log.error('Failed to load config.json:', error);
@@ -119,7 +241,7 @@ function loadConfig() {
         enabled: true,
         port: 8000,
         auto_start: true,
-        executable: path.join(__dirname, 'python-bridge', 'main.py')
+        executable: 'BBK-Bridge.exe'
       },
       ui: {
         popup_duration: 5000,
@@ -148,12 +270,30 @@ function createEmployeeWindow() {
       contextIsolation: true,
       preload: path.join(__dirname, 'renderer', 'employee-preload.js')
     },
-    icon: path.join(__dirname, 'assets', 'icon.png'),
+    icon: path.join(__dirname, 'resources', 'icon.ico'),
     title: 'BBK Gym - Employee Dashboard',
     backgroundColor: '#0f172a'
   });
 
   employeeWindow.loadURL(config.screens.employee.url);
+
+  employeeWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+    log.error(`Employee window failed to load: ${errorCode} ${errorDescription} (${validatedURL})`);
+    dialog.showMessageBox(employeeWindow, {
+      type: 'error',
+      title: 'Dashboard Failed to Load',
+      message: 'Could not load the cloud dashboard.',
+      detail: `${errorDescription}\n\nURL: ${validatedURL}\n\nCheck your internet connection and try again.`,
+      buttons: ['Reload', 'Close'],
+      defaultId: 0
+    }).then(({ response }) => {
+      if (response === 0) employeeWindow.loadURL(config.screens.employee.url);
+    });
+  });
+
+  employeeWindow.webContents.on('did-finish-load', () => {
+    log.info('Employee dashboard loaded successfully');
+  });
 
   if (config.screens.employee.dev_tools) {
     employeeWindow.webContents.openDevTools();
@@ -193,7 +333,7 @@ function createMemberWindow() {
       contextIsolation: true,
       preload: path.join(__dirname, 'renderer', 'member-preload.js')
     },
-    icon: path.join(__dirname, 'assets', 'icon.png'),
+    icon: path.join(__dirname, 'resources', 'icon.ico'),
     title: 'BBK Gym - Member Kiosk',
     backgroundColor: '#000000',
     autoHideMenuBar: true,
@@ -254,8 +394,40 @@ function killExistingBridge() {
 }
 
 /**
- * Start Python bridge service
+ * Resolve path to BBK-Bridge.exe (required for delivery packages)
  */
+function resolveBridgeExePath() {
+  const configured = (config.python_bridge && config.python_bridge.executable) || 'BBK-Bridge.exe';
+  // Absolute path already
+  if (path.isAbsolute(configured)) {
+    return configured;
+  }
+  // Prefer python-bridge/<name>
+  const inBridgeDir = path.join(BUNDLED_DIR, 'python-bridge', path.basename(configured));
+  if (fs.existsSync(inBridgeDir)) {
+    return inBridgeDir;
+  }
+  // Fallback: treat as relative to app root
+  return path.join(BUNDLED_DIR, configured);
+}
+
+/**
+ * True if local bridge /health responds
+ */
+function isBridgeHealthy(port) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${port}/health`, { timeout: 2000 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
 async function startPythonBridge() {
   if (!config.python_bridge.enabled || !config.python_bridge.auto_start) {
     log.info('Python bridge disabled in config');
@@ -265,15 +437,33 @@ async function startPythonBridge() {
   try {
     log.info('Starting Python bridge service...');
     
-    // Check if port is available
     const port = config.python_bridge.port || 8000;
+
+    // If START.bat (or another launcher) already started a healthy EXE, reuse it
+    const alreadyHealthy = await isBridgeHealthy(port);
+    if (alreadyHealthy) {
+      log.info(`Bridge already healthy on port ${port} — skipping spawn`);
+      // #region agent log
+      agentLog('A', 'main-hardware-bridge.js:startPythonBridge', 'reusing already-healthy bridge', { port });
+      // #endregion
+      setTimeout(async () => {
+        await connectToPythonBridge();
+        startCaptureWatchdog();
+        const shouldStartTunnel = config.screens.employee.url.includes('vercel.app') || config.cloudflare?.enabled;
+        if (shouldStartTunnel) {
+          await startCloudflareTunnel();
+        }
+        setTimeout(() => maybePromptHardwareRetry(null), 8000);
+      }, 500);
+      return;
+    }
+
     const portAvailable = await isPortAvailable(port);
     
     if (!portAvailable) {
-      log.warn(`Port ${port} is already in use, killing existing bridge process...`);
+      log.warn(`Port ${port} is in use but not healthy — restarting bridge...`);
       await killExistingBridge();
       
-      // Wait and check again
       await new Promise(resolve => setTimeout(resolve, 2000));
       const stillBusy = !(await isPortAvailable(port));
       if (stillBusy) {
@@ -282,16 +472,46 @@ async function startPythonBridge() {
       }
     }
     
-    // Build full path to BBK-Bridge.exe
-    const exePath = path.join(__dirname, 'python-bridge', config.python_bridge.executable);
-    const workingDir = path.join(__dirname, 'python-bridge');
+    const workingDir = path.join(BUNDLED_DIR, 'python-bridge');
+    const debugSourceMarker = path.join(workingDir, '.debug-source');
+    const usePythonSource = process.env.BBK_BRIDGE_SOURCE === '1' || fs.existsSync(debugSourceMarker);
+    const exePath = resolveBridgeExePath();
+    const mainPy = path.join(workingDir, 'main.py');
+
+    let spawnCmd;
+    let spawnArgs;
+    if (usePythonSource && fs.existsSync(mainPy)) {
+      spawnCmd = process.env.BBK_PYTHON || 'python';
+      spawnArgs = [mainPy];
+      log.info(`DEBUG: launching bridge from Python source: ${spawnCmd} ${mainPy}`);
+      agentLog('A', 'main-hardware-bridge.js:startPythonBridge', 'spawning python source bridge', {
+        spawnCmd, mainPy,
+      });
+    } else if (fs.existsSync(exePath)) {
+      spawnCmd = exePath;
+      spawnArgs = [];
+      log.info(`Launching bridge EXE: ${exePath}`);
+    } else if (fs.existsSync(mainPy)) {
+      spawnCmd = process.env.BBK_PYTHON || 'python';
+      spawnArgs = [mainPy];
+      log.warn(`BBK-Bridge.exe missing — falling back to Python source: ${mainPy}`);
+    } else {
+      log.error(`BBK-Bridge.exe not found at: ${exePath}`);
+      log.error('Delivery packages require python-bridge/BBK-Bridge.exe');
+      return;
+    }
     
-    log.info(`Launching bridge: ${exePath}`);
-    
-    // Spawn executable directly (it's a standalone .exe, not a Python script)
-    pythonProcess = spawn(exePath, [], {
+    // Spawn standalone EXE (no Python install needed) or python source for debug
+    pythonProcess = spawn(spawnCmd, spawnArgs, {
       cwd: workingDir,
-      env: { ...process.env }
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+
+    pythonProcess.on('error', (err) => {
+      log.error(`Failed to spawn bridge (${spawnCmd}): ${err.message}`);
+      pythonProcess = null;
     });
     
     pythonProcess.stdout.on('data', (data) => {
@@ -307,17 +527,30 @@ async function startPythonBridge() {
       pythonProcess = null;
       
       // Auto-restart on crash
-      if (code !== 0 && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      if (!isQuitting && code !== 0 && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
         reconnectAttempts++;
         log.info(`Attempting to restart Python bridge (attempt ${reconnectAttempts})...`);
         setTimeout(startPythonBridge, 5000);
       }
     });
     
-    // Wait for service to start, then connect WebSocket
+    // Wait until healthy (fingerprint connect can take several seconds), then WS
     setTimeout(async () => {
+      let healthy = false;
+      for (let i = 0; i < 20; i++) {
+        healthy = await isBridgeHealthy(port);
+        if (healthy) break;
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      if (!healthy) {
+        log.error('Bridge did not become healthy within timeout');
+      } else {
+        // After bridge is up, hardware may still be connecting in background —
+        // wait a bit then offer Try Again if devices are offline.
+        setTimeout(() => maybePromptHardwareRetry(null), 8000);
+        startCaptureWatchdog();
+      }
       await connectToPythonBridge();
-      // Start Cloudflare tunnel if using cloud dashboard
       const shouldStartTunnel = config.screens.employee.url.includes('vercel.app') || config.cloudflare?.enabled;
       log.info(`Tunnel check: vercel=${config.screens.employee.url.includes('vercel.app')}, cloudflare.enabled=${config.cloudflare?.enabled}, shouldStart=${shouldStartTunnel}`);
       if (shouldStartTunnel) {
@@ -325,7 +558,7 @@ async function startPythonBridge() {
       } else {
         log.warn('Cloudflare tunnel disabled - running in local-only mode');
       }
-    }, 3000);
+    }, 1000);
     
   } catch (error) {
     log.error('Failed to start Python bridge:', error);
@@ -338,12 +571,13 @@ async function startPythonBridge() {
  */
 async function startCloudflareTunnel() {
   try {
-    // Check if cloudflared is available
+    // Re-try loading module (may have been installed after first require)
     if (!Tunnel) {
-      log.error('❌ Cloudflare tunnel not available - cloudflared module not installed');
-      log.error('To enable tunnel:');
-      log.error('1. Run: npm install cloudflared');
-      log.error('2. Restart the app');
+      loadCloudflared();
+    }
+    if (!Tunnel) {
+      log.warn('Cloudflare tunnel skipped - cloudflared module not installed');
+      log.warn('Local Electron hardware (fingerprint enroll / door) still works via IPC.');
       return;
     }
     
@@ -360,9 +594,7 @@ async function startCloudflareTunnel() {
       tunnel = Tunnel.withToken(tunnelToken);
     } else {
       // Use quick tunnel (URL changes on restart - not recommended)
-      log.warn('⚠️ No tunnel token configured! URL will change on restart!');
-      log.warn('⚠️ To get a permanent URL, add tunnel_token to config.json');
-      log.warn('⚠️ Visit: https://dash.cloudflare.com to create a tunnel');
+      log.warn('No tunnel token configured! URL will change on restart!');
       tunnel = Tunnel.quick(`http://localhost:${port}`);
     }
     
@@ -371,67 +603,47 @@ async function startCloudflareTunnel() {
     // Wait for tunnel URL
     tunnel.once('url', (url) => {
       tunnelUrl = url;
-      const isStatic = tunnelToken ? true : false;
+      const isStatic = !!tunnelToken;
       
-      log.info(`✅ Cloudflare tunnel established: ${tunnelUrl}`);
-      log.info(`🌐 Cloud dashboard can now connect to: ${tunnelUrl.replace('https://', '')}`);
+      log.info(`Cloudflare tunnel established: ${tunnelUrl}`);
       
-      if (isStatic) {
-        log.info(`📌 This URL is PERMANENT and never changes!`);
-      } else {
-        log.warn(`⚠️ This URL is TEMPORARY and will change on restart!`);
-        log.warn(`⚠️ Add tunnel_token to config.json for a permanent URL`);
-      }
-      
-      // Show notification
       if (Notification.isSupported()) {
-        const title = isStatic 
-          ? 'BBK Bridge - Permanent Tunnel Active'
-          : 'BBK Bridge - Temporary Tunnel (URL Changes on Restart)';
-        
-        const body = isStatic
-          ? `✅ PERMANENT URL: ${tunnelUrl}\n\nAdd to Vercel:\nNEXT_PUBLIC_BRIDGE_URL=${tunnelUrl.replace('https://', '')}\n\n📌 This URL NEVER changes!`
-          : `⚠️ TEMPORARY URL: ${tunnelUrl}\n\nThis URL changes every restart!\n\nTo get a permanent URL:\n1. Visit https://dash.cloudflare.com\n2. Create a tunnel and get token\n3. Add to config.json`;
-        
         new Notification({
-          title,
-          body,
+          title: isStatic ? 'BBK Bridge - Tunnel Active' : 'BBK Bridge - Temporary Tunnel',
+          body: tunnelUrl,
           timeoutType: 'never'
         }).show();
       }
       
-      // Save URL to file for reference
-      const urlFile = path.join(__dirname, 'TUNNEL_URL.txt');
-      const instructions = isStatic
-        ? `This URL is PERMANENT and will never change!\n\nSetup Instructions:\n1. Go to https://vercel.com/your-project/settings/environment-variables\n2. Add: NEXT_PUBLIC_BRIDGE_URL = ${tunnelUrl.replace('https://', '')}\n3. Redeploy your dashboard\n4. Done! This URL is permanent.`
-        : `⚠️ WARNING: This URL is TEMPORARY!\nIt will change every time you restart the app.\n\nTo get a PERMANENT URL:\n1. Go to https://dash.cloudflare.com\n2. Click "Zero Trust" → "Networks" → "Tunnels"\n3. Create a tunnel → Get tunnel token\n4. Add to config.json:\n   "cloudflare": {\n     "enabled": true,\n     "tunnel_token": "YOUR_TOKEN_HERE"\n   }\n5. Restart app - you'll get a permanent URL!`;
+      try {
+        const urlFile = path.join(DATA_DIR, 'TUNNEL_URL.txt');
+        fs.writeFileSync(
+          urlFile,
+          `Cloudflare Tunnel URL:\n${tunnelUrl}\n\nNEXT_PUBLIC_BRIDGE_URL=${tunnelUrl.replace('https://', '')}\n`
+        );
+      } catch (e) {
+        log.warn(`Could not write TUNNEL_URL.txt: ${e.message}`);
+      }
       
-      fs.writeFileSync(urlFile, `Cloudflare Tunnel URL:\n${tunnelUrl}\n\nVercel Environment Variable:\nNEXT_PUBLIC_BRIDGE_URL=${tunnelUrl.replace('https://', '')}\n\n${instructions}`);
-      
-      // Broadcast to windows
       broadcastToWindows('tunnel-connected', { url: tunnelUrl, type: 'cloudflare', isStatic });
     });
     
-    // Handle connection events
     tunnel.once('connected', (connection) => {
       log.info(`Tunnel connected: ${connection.location} (${connection.ip})`);
     });
     
-    // Handle tunnel exit
     tunnel.on('exit', (code) => {
       log.warn(`Cloudflare tunnel process exited with code ${code}`);
       cloudflaredProcess = null;
       tunnelUrl = null;
     });
     
-    // Handle errors
     tunnel.on('error', (error) => {
       log.error('Cloudflare tunnel error:', error);
     });
     
   } catch (error) {
-    log.error('Failed to start Cloudflare tunnel:', error);
-    log.error('Will retry on next app start');
+    log.error('Failed to start Cloudflare tunnel (non-fatal):', error);
   }
 }
 
@@ -491,7 +703,7 @@ function connectToPythonBridge() {
       pythonWs = null;
       
       // Attempt reconnection
-      if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      if (!isQuitting && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
         reconnectAttempts++;
         log.info(`Reconnecting to Python bridge (attempt ${reconnectAttempts})...`);
         setTimeout(connectToPythonBridge, 2000 * reconnectAttempts);
@@ -508,8 +720,49 @@ function connectToPythonBridge() {
 /**
  * Handle events from Python bridge
  */
+/** Normalize enrollment map keys so string/number user_id always match */
+function enrollKey(userId) {
+  const n = Number(userId);
+  return Number.isFinite(n) ? n : String(userId);
+}
+
+function resolvePendingEnrollment(userId, result) {
+  const key = enrollKey(userId);
+  const pending = pendingEnrollments.get(key);
+  if (!pending) return false;
+  clearTimeout(pending.timeout);
+  pendingEnrollments.delete(key);
+  if (pending.request_id != null) {
+    pendingEnrollmentByRequest.delete(String(pending.request_id));
+  }
+  if (result && result.success) {
+    pending.resolve(result);
+  } else {
+    pending.reject(new Error((result && result.error) || 'Enrollment failed'));
+  }
+  return true;
+}
+
 async function handlePythonEvent(event) {
   log.info('Python event received:', event);
+
+  // WS command replies (enroll etc.) — resolve IPC promises by request_id
+  if (event.type === 'response') {
+    const reqId = event.request_id != null ? String(event.request_id) : null;
+    if (reqId && pendingEnrollmentByRequest.has(reqId)) {
+      const key = pendingEnrollmentByRequest.get(reqId);
+      const data = event.data || {};
+      // #region agent log
+      agentLog('C', 'main-hardware-bridge.js:response', 'enroll WS response', {
+        request_id: reqId, key, success: !!data.success, error: data.error,
+      });
+      // #endregion
+      resolvePendingEnrollment(key, data);
+      return;
+    }
+    log.info('Python response (no pending waiter):', event.request_id, event.data);
+    return;
+  }
   
   switch (event.type) {
     case 'finger_scanned':
@@ -523,16 +776,55 @@ async function handlePythonEvent(event) {
     case 'enrollment_complete':
       broadcastToWindows('enrollment-complete', event);
       showNotification('Enrollment Complete', `User ${event.user_id} enrolled successfully`);
+      
+      // #region agent log
+      agentLog('C', 'main-hardware-bridge.js:enrollment_complete', 'enrollment_complete event', {
+        user_id: event.user_id,
+        user_id_type: typeof event.user_id,
+        pendingHas: pendingEnrollments.has(enrollKey(event.user_id)),
+        pendingKeys: Array.from(pendingEnrollments.keys()).map(k => ({ k, t: typeof k })),
+      });
+      // #endregion
+      resolvePendingEnrollment(event.user_id, {
+        success: true,
+        message: 'Fingerprint enrolled successfully',
+        user_id: event.user_id,
+        finger_id: event.finger_id,
+        template: 'DEVICE_ENROLLED'
+      });
+      log.info(`Resolved enrollment promise for user ${event.user_id}`);
       break;
     
     case 'enrollment_error':
       broadcastToWindows('enrollment-error', event);
       showNotification('Enrollment Failed', event.error, 'error');
+      
+      // #region agent log
+      agentLog('C', 'main-hardware-bridge.js:enrollment_error', 'enrollment_error event', {
+        user_id: event.user_id, error: event.error,
+        pendingHas: pendingEnrollments.has(enrollKey(event.user_id)),
+      });
+      // #endregion
+      resolvePendingEnrollment(event.user_id, {
+        success: false,
+        error: event.error || 'Enrollment failed',
+      });
+      log.info(`Rejected enrollment promise for user ${event.user_id}`);
       break;
     
     case 'device_disconnected':
       showNotification('Device Disconnected', 'Fingerprint device lost connection', 'error');
       broadcastToWindows('device-disconnected', event);
+      break;
+
+    case 'device_reconnected':
+      showNotification('Device Reconnected', 'Fingerprint device connection restored');
+      broadcastToWindows('device-reconnected', event);
+      break;
+
+    case 'hardware_status':
+      broadcastToWindows('hardware-status', event);
+      maybePromptHardwareRetry(event);
       break;
     
     default:
@@ -541,65 +833,384 @@ async function handlePythonEvent(event) {
 }
 
 /**
+ * POST /hardware/retry — reconnect fingerprint + door without crashing if offline
+ */
+async function retryHardwareConnection() {
+  const port = (config.python_bridge && config.python_bridge.port) || 8000;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/hardware/retry`, {
+      method: 'POST',
+      timeout: 90000
+    });
+    const data = await res.json();
+    log.info('Hardware retry result:', data);
+    return data;
+  } catch (err) {
+    log.error('Hardware retry failed:', err);
+    return { success: false, error: err.message };
+  }
+}
+
+async function getHardwareStatusFromBridge() {
+  const port = (config.python_bridge && config.python_bridge.port) || 8000;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/hardware/status`, { timeout: 5000 });
+    return await res.json();
+  } catch (err) {
+    log.warn('Could not get hardware status:', err.message);
+    return null;
+  }
+}
+
+let _hardwarePromptOpen = false;
+
+/**
+ * Show Try Again dialog when fingerprint / door are offline
+ */
+async function maybePromptHardwareRetry(statusEvent, { force = false } = {}) {
+  if (_hardwarePromptOpen) return;
+
+  // Prefer explicit status event; otherwise poll bridge
+  let fpOk = statusEvent && statusEvent.fingerprint && statusEvent.fingerprint.connected;
+  let doorOk = statusEvent && statusEvent.doorlock && statusEvent.doorlock.connected;
+
+  if (!statusEvent) {
+    const status = await getHardwareStatusFromBridge();
+    if (!status) return;
+    fpOk = !!(status.fingerprint && status.fingerprint.connected);
+    doorOk = !!(status.doorlock && status.doorlock.connected);
+  }
+
+  if (fpOk && doorOk) {
+    if (force) {
+      showNotification('Hardware Ready', 'Fingerprint and door lock are connected');
+    }
+    return;
+  }
+
+  const missing = [];
+  if (!fpOk) missing.push('• Fingerprint device (check IP in config.json)');
+  if (!doorOk) missing.push('• Door lock (check COM port in config.json)');
+
+  _hardwarePromptOpen = true;
+  try {
+    const parent = employeeWindow && !employeeWindow.isDestroyed() ? employeeWindow : null;
+    const { response } = await dialog.showMessageBox(parent, {
+      type: 'warning',
+      title: 'Hardware Not Connected',
+      message: 'Some hardware could not be connected.',
+      detail:
+        missing.join('\n') +
+        '\n\nThe app will keep running. Fix the device / cable / IP / COM port, then click Try Again.\n\nYou can also use menu: Hardware → Try Again (Ctrl+R)',
+      buttons: ['Try Again', 'Continue Anyway'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true
+    });
+
+    if (response === 0) {
+      showNotification('Retrying Hardware', 'Connecting to fingerprint and door lock…');
+      const result = await retryHardwareConnection();
+      const fp = result && result.fingerprint && result.fingerprint.connected;
+      const door = result && result.doorlock && result.doorlock.connected;
+      if (fp && door) {
+        showNotification('Hardware Ready', 'Fingerprint and door lock connected');
+      } else if (fp || door) {
+        showNotification(
+          'Partial Connect',
+          `Fingerprint: ${fp ? 'OK' : 'offline'} | Door: ${door ? 'OK' : 'offline'}`
+        );
+        // Offer another try
+        setTimeout(() => maybePromptHardwareRetry(null, { force: true }), 500);
+      } else {
+        showNotification('Still Offline', 'Could not connect. Check devices and try again.', 'error');
+        setTimeout(() => maybePromptHardwareRetry(null, { force: true }), 500);
+      }
+    }
+  } finally {
+    _hardwarePromptOpen = false;
+  }
+}
+
+/**
  * Handle finger scan event
  */
 async function handleFingerScanned(data) {
   const { user_id, timestamp, punch_type } = data;
-  
+
+  // Deduplicate rapid scans from the same user (device often sends duplicates)
+  const now = Date.now();
+  const lastScan = recentScans.get(String(user_id));
+  if (lastScan && (now - lastScan) < SCAN_COOLDOWN_MS) {
+    log.info(`Duplicate scan suppressed for user_id=${user_id} (${now - lastScan}ms since last scan)`);
+    // #region agent log
+    agentLog('E', 'main-hardware-bridge.js:handleFingerScanned', 'electron duplicate suppressed', {
+      user_id, delta_ms: now - lastScan, cooldown_ms: SCAN_COOLDOWN_MS,
+    });
+    // #endregion
+    return;
+  }
+  recentScans.set(String(user_id), now);
+  // Clean up stale entries to avoid memory growth
+  for (const [id, ts] of recentScans.entries()) {
+    if (now - ts > SCAN_COOLDOWN_MS) recentScans.delete(id);
+  }
+
   log.info(`Finger scanned: user_id=${user_id}, punch_type=${punch_type}`);
+  // #region agent log
+  agentLog('D', 'main-hardware-bridge.js:handleFingerScanned', 'finger_scanned received', {
+    user_id, punch_type, timestamp, user_id_type: typeof user_id,
+  });
+  // #endregion
   
   try {
-    // user_id from fingerprint device is the register_id in members table
-    // Search by register_id and get full member data with activations in ONE call
-    const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
-    const searchUrl = `${apiUrl}/api/members/search?register_id=${user_id}`;
-    log.info(`Searching for member with register_id ${user_id} at: ${searchUrl}`);
-    
-    const searchResponse = await fetch(searchUrl);
-    
-    log.info(`Search response status: ${searchResponse.status}`);
-    
-    if (!searchResponse.ok) {
-      const errorText = await searchResponse.text();
-      log.error(`Failed to search member by register_id ${user_id}: ${searchResponse.status} - ${errorText}`);
-      showNotification('Error', 'Member not found', 'error');
-      return;
+    // user_id from fingerprint device is the register_id in members table.
+    // Employee device_user_id = user.id + 10000 (>= 10001), member Regi_numbers are smaller.
+    const isEmployee = user_id >= 10001;
+
+    if (isEmployee) {
+      await handleEmployeeScan(user_id, timestamp);
+    } else {
+      // user_id from fingerprint device is the register_id in members table
+      // Search by register_id and get full member data with activations in ONE call
+      const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
+      const searchUrl = `${apiUrl}/api/members/search?register_id=${user_id}`;
+      log.info(`Searching for member with register_id ${user_id} at: ${searchUrl}`);
+
+      const searchResponse = await fetch(searchUrl);
+
+      log.info(`Search response status: ${searchResponse.status}`);
+
+      if (!searchResponse.ok) {
+        const errorText = await searchResponse.text();
+        log.error(`Failed to search member by register_id ${user_id}: ${searchResponse.status} - ${errorText}`);
+        // #region agent log
+        agentLog('D', 'main-hardware-bridge.js:handleFingerScanned', 'member search failed', {
+          user_id, status: searchResponse.status, errorText: String(errorText).slice(0, 200),
+        });
+        // #endregion
+        // Server/lookup error — NOT proof the finger is unknown. Tell staff, record separately.
+        showUnknownFingerprintPopup(user_id, timestamp, 'lookup_failed');
+        reportScanEvent({ status: 'lookup_failed', device_user_id: user_id, timestamp });
+        return;
+      }
+
+      const searchResult = await searchResponse.json();
+      log.info(`Search result:`, JSON.stringify(searchResult, null, 2));
+
+      if (!searchResult.success || !searchResult.data || searchResult.data.length === 0) {
+        log.error(`No member found with register_id ${user_id}`);
+        // #region agent log
+        agentLog('D', 'main-hardware-bridge.js:handleFingerScanned', 'member not found for register_id', {
+          user_id,
+        });
+        // #endregion
+        showUnknownFingerprintPopup(user_id, timestamp, 'unmatched');
+        reportScanEvent({ status: 'unmatched', device_user_id: user_id, timestamp });
+        return;
+      }
+
+      const fullMember = searchResult.data[0];
+      const memberId = fullMember.id;
+      log.info(`Found member ID: ${memberId} for register_id: ${user_id}`);
+
+      // Process member validation and access control
+      await processValidMember(fullMember, user_id, timestamp);
+
+      // Finger matched a member => it works. Let the webapp mark fingerprint_enrolled in DB.
+      reportScanEvent({
+        status: 'matched',
+        device_user_id: user_id,
+        member_id: Number(memberId),
+        timestamp,
+      });
     }
-    
-    const searchResult = await searchResponse.json();
-    log.info(`Search result:`, JSON.stringify(searchResult, null, 2));
-    
-    if (!searchResult.success || !searchResult.data || searchResult.data.length === 0) {
-      log.error(`No member found with register_id ${user_id}`);
-      showNotification('Access Denied', 'Member not found', 'error');
-      return;
-    }
-    
-    const fullMember = searchResult.data[0];
-    const memberId = fullMember.id;
-    log.info(`Found member ID: ${memberId} for register_id: ${user_id}`);
-    
-    // Process member validation and access control
-    await processValidMember(fullMember, user_id, timestamp);
-    
+
   } catch (error) {
     log.error('Error handling finger scan:', error);
+    // #region agent log
+    agentLog('D', 'main-hardware-bridge.js:handleFingerScanned', 'handleFingerScanned exception', {
+      user_id, error: String(error && error.message ? error.message : error),
+    });
+    // #endregion
+    // Don't fail silently — show staff something on the gym screens too
+    showUnknownFingerprintPopup(user_id, timestamp, 'lookup_failed');
+    reportScanEvent({ status: 'lookup_failed', device_user_id: user_id, timestamp });
     showNotification('Error', 'Failed to process attendance', 'error');
   }
+}
+
+/**
+ * Popup + notification for a finger ID the system cannot resolve to a member.
+ * kind: 'unmatched' (not registered) | 'lookup_failed' (server/network problem)
+ */
+function showUnknownFingerprintPopup(deviceUserId, timestamp, kind = 'unmatched') {
+  const isUnmatched = kind === 'unmatched';
+  const message = isUnmatched
+    ? `Fingerprint ID ${deviceUserId} is not registered - see staff to update fingerprint`
+    : `Could not verify fingerprint ID ${deviceUserId} - please scan again or see staff`;
+  broadcastToWindows('show-member-popup', {
+    user_id: null,
+    register_id: deviceUserId,
+    name: isUnmatched ? 'Unknown Fingerprint' : 'Verification Failed',
+    phone: '',
+    expiry_date: null,
+    is_valid: false,
+    message,
+    timestamp,
+  });
+  setTimeout(() => broadcastToWindows('hide-member-popup'), 5000);
+  showNotification(
+    isUnmatched ? 'Unknown Fingerprint' : 'Verification Failed',
+    message,
+    'error'
+  );
+}
+
+/**
+ * Report a scan result to the webapp (fire-and-forget; never blocks the door).
+ * unmatched      -> adds/bumps row in "Unmatched scans" list
+ * matched        -> auto-marks members.fingerprint_enrolled = TRUE
+ * lookup_failed  -> logged only (does not create unmatched rows)
+ */
+function reportScanEvent(payload) {
+  const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
+  const body = {
+    gym_id: Number(config.gym_id) || 1,
+    ...payload,
+    device_user_id: Number(payload.device_user_id),
+    timestamp: payload.timestamp ? String(payload.timestamp) : new Date().toISOString(),
+  };
+  (async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const res = await postJsonWithTimeout(`${apiUrl}/api/fingerprints/scan-event`, body);
+      if (res.ok) {
+        log.info(`scan-event ${body.status} reported for device_user_id=${body.device_user_id}`);
+        return;
+      }
+      log.warn(`scan-event ${body.status} attempt ${attempt} failed:`, res.error || res.status);
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+    }
+    agentLog('D', 'main-hardware-bridge.js:reportScanEvent', 'scan-event report failed', {
+      status: body.status, device_user_id: body.device_user_id,
+    });
+  })().catch((err) => log.error('reportScanEvent error:', err));
+}
+
+/**
+ * Handle fingerprint scan from an employee (device_user_id >= 10001)
+ */
+async function handleEmployeeScan(deviceUserId, timestamp) {
+  const userId = deviceUserId - 10000; // reverse the offset
+  log.info(`Employee scan detected: device_user_id=${deviceUserId}, user_id=${userId}`);
+
+  try {
+    const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
+    const empUrl = new URL(`${apiUrl}/api/employees/${userId}`);
+    const protocol = empUrl.protocol === 'https:' ? https : http;
+
+    // Fetch the employee record
+    const employeeData = await new Promise((resolve, reject) => {
+      const req = protocol.request({
+        hostname: empUrl.hostname,
+        port: empUrl.port || (empUrl.protocol === 'https:' ? 443 : 80),
+        path: empUrl.pathname,
+        method: 'GET',
+        headers: { 'Content-Type': 'application/json' }
+      }, (res) => {
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => {
+          try { resolve(JSON.parse(data)); } catch { resolve(null); }
+        });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    if (!employeeData || !employeeData.success || !employeeData.data) {
+      log.warn(`Employee not found for user_id=${userId}`);
+      showNotification('Access Denied', 'Employee not found', 'error');
+      broadcastToWindows('show-member-popup', {
+        name: 'Unknown Employee',
+        is_valid: false,
+        message: 'Access Denied - Employee not found',
+        timestamp
+      });
+      return;
+    }
+
+    const emp = employeeData.data;
+
+    if (!emp.door_access_enabled) {
+      log.warn(`Employee ${emp.first_name} ${emp.last_name} does not have door access enabled`);
+      showNotification('Access Denied', `${emp.first_name || emp.username} - Door access not enabled`, 'error');
+      broadcastToWindows('show-member-popup', {
+        name: `${emp.first_name || ''} ${emp.last_name || ''}`.trim() || emp.username,
+        is_valid: false,
+        message: 'Access Denied - Door access not enabled',
+        timestamp
+      });
+      setTimeout(() => broadcastToWindows('hide-member-popup'), 5000);
+      return;
+    }
+
+    // Access granted — open door
+    await openDoor();
+
+    const name = `${emp.first_name || ''} ${emp.last_name || ''}`.trim() || emp.username;
+    log.info(`Employee access granted for ${name}`);
+    showNotification('Employee Access Granted', `Welcome, ${name}!`);
+
+    // Mark employee attendance (fire-and-forget — don't block door popup)
+    markEmployeeAttendance(userId).catch(err =>
+      log.error('markEmployeeAttendance failed:', err)
+    );
+
+    broadcastToWindows('show-member-popup', {
+      name,
+      phone: emp.number || '',
+      is_valid: true,
+      message: 'Employee Access Granted',
+      expiry_date: null,
+      timestamp
+    });
+    setTimeout(() => broadcastToWindows('hide-member-popup'), 5000);
+
+  } catch (error) {
+    log.error('Error handling employee scan:', error);
+    showNotification('Error', 'Failed to process employee access', 'error');
+  }
+}
+
+/**
+ * Prefer a registration with a still-valid activation; fall back to newest registration.
+ */
+function pickRegistrationForAttendance(registrations) {
+  if (!registrations || registrations.length === 0) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const withValid = registrations.find((r) => {
+    const end = r.activation && r.activation.end_date;
+    if (!end) return false;
+    const endDate = new Date(end);
+    endDate.setHours(0, 0, 0, 0);
+    return endDate >= today;
+  });
+  return withValid || registrations[0];
 }
 
 /**
  * Process valid member and check access
  */
 async function processValidMember(fullMember, registerId, timestamp) {
-  const memberId = fullMember.id;
+  const memberId = Number(fullMember.id);
   
-  // Get the most recent registration with activation data
   const registrations = fullMember.registration_gym_members || [];
-  const latestRegistration = registrations.length > 0 ? registrations[0] : null;
+  const registration = pickRegistrationForAttendance(registrations);
   
   // Get activation from the registration (contains end_date)
-  const activation = latestRegistration?.activation || null;
+  const activation = registration?.activation || null;
   
   // Check if member has valid activation
   let isValid = false;
@@ -629,8 +1240,13 @@ async function processValidMember(fullMember, registerId, timestamp) {
   }
   
   // Mark attendance regardless of validity (for tracking)
-  if (latestRegistration) {
-    await markAttendance(memberId, latestRegistration.id);
+  if (registration && registration.id) {
+    await markAttendance(memberId, Number(registration.id));
+  } else {
+    log.error(`Skipping attendance mark: member ${memberId} has no registration_gym_members`);
+    agentLog('D', 'main-hardware-bridge.js:processValidMember', 'attendance skipped — no registration', {
+      memberId, registerId, registrationCount: registrations.length,
+    });
   }
   
   // Prepare member data to display
@@ -662,69 +1278,138 @@ async function processValidMember(fullMember, registerId, timestamp) {
 }
 
 /**
- * Mark attendance (check-in or check-out)
+ * POST JSON to cloud API with timeout. Resolves { ok, status, body } or { ok:false, error }.
  */
-async function markAttendance(memberId, registrationId) {
+function postJsonWithTimeout(targetUrl, payload, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    try {
+      const url = new URL(targetUrl);
+      const protocol = url.protocol === 'https:' ? https : http;
+      const postData = JSON.stringify(payload);
+      const req = protocol.request({
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: url.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(postData),
+        },
+        timeout: timeoutMs,
+      }, (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          let body = null;
+          try { body = JSON.parse(data); } catch { body = { raw: data }; }
+          resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body });
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        resolve({ ok: false, error: 'timeout' });
+      });
+      req.on('error', (error) => {
+        resolve({ ok: false, error: String(error && error.message ? error.message : error) });
+      });
+      req.write(postData);
+      req.end();
+    } catch (error) {
+      resolve({ ok: false, error: String(error && error.message ? error.message : error) });
+    }
+  });
+}
+
+/**
+ * Mark attendance (check-in or check-out) with retries.
+ */
+async function markAttendance(memberId, registrationId, attempt = 1) {
+  const MAX_ATTEMPTS = 3;
   try {
     const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
     const attendanceUrl = `${apiUrl}/api/attendance/mark`;
     
-    log.info(`Marking attendance for member ${memberId}, registration ${registrationId}`);
+    log.info(`Marking attendance for member ${memberId}, registration ${registrationId} (attempt ${attempt}/${MAX_ATTEMPTS})`);
     
-    // Use native http/https POST
-    const url = new URL(attendanceUrl);
-    const protocol = url.protocol === 'https:' ? https : http;
-    const postData = JSON.stringify({
-      member_id: memberId,
-      registration_id: registrationId
+    const response = await postJsonWithTimeout(attendanceUrl, {
+      member_id: Number(memberId),
+      registration_id: Number(registrationId),
     });
-    
-    const options = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
-      path: url.pathname,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(postData)
+
+    if (!response.ok && !response.body) {
+      log.error('Error marking attendance:', response.error);
+      agentLog('D', 'main-hardware-bridge.js:markAttendance', 'attendance request error', {
+        memberId, registrationId, attempt, error: response.error,
+      });
+      if (attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        return markAttendance(memberId, registrationId, attempt + 1);
       }
-    };
-    
-    return new Promise((resolve, reject) => {
-      const req = protocol.request(options, (res) => {
-        let data = '';
-        
-        res.on('data', (chunk) => {
-          data += chunk;
-        });
-        
-        res.on('end', () => {
-          try {
-            const result = JSON.parse(data);
-            if (result.success) {
-              log.info(`Attendance marked: ${result.action} at ${new Date().toLocaleTimeString()}`);
-              resolve(result);
-            } else {
-              log.error('Failed to mark attendance:', result.error);
-              resolve(null);
-            }
-          } catch (error) {
-            log.error('Error parsing attendance response:', error);
-            resolve(null);
-          }
-        });
+      return null;
+    }
+
+    const result = response.body || {};
+    // already-completed is not a lost mark — treat as success for logging
+    if (result.success || result.action === 'already-completed') {
+      log.info(`Attendance marked: ${result.action || 'ok'} at ${new Date().toLocaleTimeString()}`);
+      agentLog('D', 'main-hardware-bridge.js:markAttendance', 'attendance marked ok', {
+        memberId, registrationId, action: result.action, attempt,
       });
-      
-      req.on('error', (error) => {
-        log.error('Error marking attendance:', error);
-        resolve(null); // Don't fail the door opening if attendance fails
-      });
-      
-      req.write(postData);
-      req.end();
+      return result;
+    }
+
+    log.error('Failed to mark attendance:', result.error || result.message || result);
+    agentLog('D', 'main-hardware-bridge.js:markAttendance', 'attendance mark failed', {
+      memberId, registrationId, attempt, error: result.error || result.message, status: response.status,
     });
+    if (attempt < MAX_ATTEMPTS && response.status >= 500) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      return markAttendance(memberId, registrationId, attempt + 1);
+    }
+    return null;
   } catch (error) {
     log.error('Error in markAttendance:', error);
+    if (attempt < MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      return markAttendance(memberId, registrationId, attempt + 1);
+    }
+    return null;
+  }
+}
+
+/**
+ * Mark employee attendance via /api/employees/attendance/mark (with retries).
+ */
+async function markEmployeeAttendance(userId, attempt = 1) {
+  const MAX_ATTEMPTS = 3;
+  try {
+    const apiUrl = config.cloud?.base_url || 'https://bbkdashboard.vercel.app';
+    const attendanceUrl = `${apiUrl}/api/employees/attendance/mark`;
+    const response = await postJsonWithTimeout(attendanceUrl, { user_id: Number(userId) });
+
+    if (!response.ok && !response.body) {
+      log.error('Employee attendance request error:', response.error);
+      if (attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        return markEmployeeAttendance(userId, attempt + 1);
+      }
+      return null;
+    }
+
+    const result = response.body || {};
+    if (result.error && attempt < MAX_ATTEMPTS && response.status >= 500) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      return markEmployeeAttendance(userId, attempt + 1);
+    }
+
+    log.info(`Employee attendance: ${result.action || 'done'} for user_id=${userId}`);
+    return result;
+  } catch (error) {
+    log.error('Error in markEmployeeAttendance:', error);
+    if (attempt < MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      return markEmployeeAttendance(userId, attempt + 1);
+    }
     return null;
   }
 }
@@ -920,16 +1605,34 @@ function createMenu() {
       label: 'Hardware',
       submenu: [
         {
+          label: 'Try Again (Reconnect Hardware)',
+          accelerator: 'Ctrl+R',
+          click: async () => {
+            showNotification('Retrying Hardware', 'Connecting to fingerprint and door lock…');
+            const result = await retryHardwareConnection();
+            const fp = result && result.fingerprint && result.fingerprint.connected;
+            const door = result && result.doorlock && result.doorlock.connected;
+            if (fp && door) {
+              showNotification('Hardware Ready', 'Fingerprint and door lock connected');
+            } else {
+              await maybePromptHardwareRetry(null, { force: true });
+            }
+          }
+        },
+        {
           label: 'Fingerprint Device',
           submenu: [
             {
               label: 'Reconnect',
-              click: () => {
-                sendToPythonBridge({
-                  type: 'command',
-                  action: 'reconnect_device',
-                  request_id: Date.now().toString()
-                });
+              click: async () => {
+                const result = await retryHardwareConnection();
+                showNotification(
+                  'Fingerprint',
+                  (result && result.fingerprint && result.fingerprint.connected)
+                    ? 'Connected'
+                    : ((result && result.fingerprint && result.fingerprint.error) || 'Not connected'),
+                  (result && result.fingerprint && result.fingerprint.connected) ? undefined : 'error'
+                );
               }
             },
             {
@@ -961,8 +1664,7 @@ function createMenu() {
         {
           label: 'Gym-Bridge Status',
           click: () => {
-            // Open health check in browser
-            require('electron').shell.openExternal(`http://localhost:${config.python_bridge.port}/health`);
+            shell.openExternal(`http://localhost:${config.python_bridge.port}/health`);
           }
         }
       ]
@@ -998,29 +1700,97 @@ function createMenu() {
 
 // ==================== IPC Handlers ====================
 
+// Store pending enrollment requests (resolved by enrollment_complete / enrollment_error / WS response)
+const pendingEnrollments = new Map();
+const pendingEnrollmentByRequest = new Map();
+
 /**
  * Handle fingerprint enrollment request from renderer
  */
-ipcMain.handle('enroll-fingerprint', async (event, { user_id, finger_id }) => {
-  log.info(`Enrollment requested for user ${user_id}, finger ${finger_id}`);
+ipcMain.handle('enroll-fingerprint', async (event, { user_id, name, finger_id, replace }) => {
+  const key = enrollKey(user_id);
+  log.info(`Enrollment requested for user ${user_id} (${name}), finger ${finger_id}, replace=${!!replace}`);
+  // #region agent log
+  agentLog('C', 'main-hardware-bridge.js:enroll-fingerprint', 'enroll IPC requested', {
+    user_id, key, name, finger_id, replace: !!replace, user_id_type: typeof user_id,
+  });
+  // #endregion
   
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const request_id = Date.now().toString();
     
-    // Send command to Python
+    // Set timeout for enrollment (2 minutes — device waits for finger press)
+    const timeout = setTimeout(() => {
+      if (pendingEnrollments.has(key)) {
+        pendingEnrollments.delete(key);
+        pendingEnrollmentByRequest.delete(request_id);
+        // #region agent log
+        agentLog('C', 'main-hardware-bridge.js:enroll-fingerprint', 'enroll TIMEOUT', {
+          user_id, key, user_id_type: typeof user_id,
+        });
+        // #endregion
+        // Ask Python to recover capture/session so the next enroll is not stuck
+        fetch(`http://127.0.0.1:${(config.python_bridge && config.python_bridge.port) || 8000}/fingerprint/capture/start`, {
+          method: 'POST',
+        }).catch(() => {});
+        reject(new Error('Enrollment timeout - please try again'));
+      }
+    }, 120000);
+
+    pendingEnrollments.set(key, { resolve, reject, timeout, request_id });
+    pendingEnrollmentByRequest.set(request_id, key);
+    
+    // Send command to Python with name + replace flag for updates
     sendToPythonBridge({
       type: 'command',
       action: 'enroll_fingerprint',
-      payload: { user_id, finger_id },
+      payload: {
+        user_id: key,
+        name: name || `User ${user_id}`,
+        finger_id: finger_id ?? 0,
+        replace: !!replace,
+      },
       request_id
     });
     
-    // Listen for response
-    // In production, you'd set up a proper request/response handler
-    setTimeout(() => {
-      resolve({ success: true, message: 'Enrollment started' });
-    }, 1000);
+    log.info(`Enrollment command sent for user ${key}, waiting for device...`);
   });
+});
+
+/**
+ * Delete a user (and their fingerprints) from the ZK device
+ */
+ipcMain.handle('delete-fingerprint-user', async (event, { user_id }) => {
+  log.info(`Delete fingerprint user requested: ${user_id}`);
+
+  if (!user_id && user_id !== 0) {
+    return { success: false, error: 'user_id is required' };
+  }
+
+  // Prefer local HTTP bridge (returns real success/error); fall back to WS command
+  try {
+    const port = (config.python_bridge && config.python_bridge.port) || 8000;
+    const res = await fetch(`http://127.0.0.1:${port}/fingerprint/user/${user_id}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success !== false) {
+      return { success: true, message: data.message || `User ${user_id} deleted` };
+    }
+    // If HTTP failed, still try WS
+    log.warn('HTTP delete failed, trying WS command:', data.error || res.status);
+  } catch (err) {
+    log.warn('HTTP delete unavailable, trying WS command:', err.message);
+  }
+
+  sendToPythonBridge({
+    type: 'command',
+    action: 'delete_user',
+    payload: { user_id },
+    request_id: Date.now().toString(),
+  });
+
+  return { success: true, message: `Delete command sent for user ${user_id}` };
 });
 
 /**
@@ -1058,23 +1828,44 @@ ipcMain.handle('close-door', async (event) => {
  * Get hardware status
  */
 ipcMain.handle('get-hardware-status', async (event) => {
+  const bridgeStatus = await getHardwareStatusFromBridge();
   return {
     python_bridge: {
       connected: pythonWs && pythonWs.readyState === WebSocket.OPEN,
       reconnect_attempts: reconnectAttempts
     },
     fingerprint: {
-      configured: !!config.hardware.fingerprint.ip
+      configured: !!(config.hardware && config.hardware.fingerprint && config.hardware.fingerprint.ip),
+      connected: !!(bridgeStatus && bridgeStatus.fingerprint && bridgeStatus.fingerprint.connected)
     },
     doorlock: {
-      configured: !!config.hardware.doorlock.port
+      configured: !!(config.hardware && config.hardware.doorlock && config.hardware.doorlock.port),
+      connected: !!(bridgeStatus && bridgeStatus.doorlock && bridgeStatus.doorlock.connected),
+      port: bridgeStatus && bridgeStatus.doorlock ? bridgeStatus.doorlock.port : null
     }
   };
 });
 
+ipcMain.handle('retry-hardware', async () => {
+  return await retryHardwareConnection();
+});
+
 // ==================== App Lifecycle ====================
 
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+app.on('second-instance', () => {
+  if (employeeWindow) {
+    if (employeeWindow.isMinimized()) employeeWindow.restore();
+    employeeWindow.focus();
+  }
+});
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   log.info('App ready, initializing...');
   
   // Load config
@@ -1105,29 +1896,41 @@ app.on('activate', () => {
   }
 });
 
-app.on('before-quit', async () => {
+app.on('before-quit', async (event) => {
+  // A duplicate launch must not tear down the running instance's bridge
+  if (!gotSingleInstanceLock || cleanupDone) return;
+  // Electron does not wait for async listeners, so hold the quit until cleanup finishes
+  event.preventDefault();
+  if (isQuitting) return;
+  isQuitting = true;
   log.info('App quitting, cleaning up...');
   
-  // Stop Cloudflare tunnel
-  await stopCloudflareTunnel();
-  
-  // Close WebSocket
-  if (pythonWs) {
-    pythonWs.close();
-  }
-  
-  // Kill Python process gracefully
-  if (pythonProcess) {
-    try {
-      pythonProcess.kill('SIGTERM');
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    } catch (err) {
-      log.error('Error killing python process:', err);
+  try {
+    // Stop Cloudflare tunnel
+    await stopCloudflareTunnel();
+    
+    // Close WebSocket
+    if (pythonWs) {
+      pythonWs.close();
     }
+    
+    // Kill Python process gracefully
+    if (pythonProcess) {
+      try {
+        pythonProcess.kill('SIGTERM');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      } catch (err) {
+        log.error('Error killing python process:', err);
+      }
+    }
+    
+    // Force kill any remaining BBK-Bridge processes
+    await killExistingBridge();
+  } finally {
+    cleanupDone = true;
+    log.info('Cleanup complete');
+    app.quit();
   }
-  
-  // Force kill any remaining BBK-Bridge processes
-  await killExistingBridge();
 });
 
 // Handle uncaught exceptions

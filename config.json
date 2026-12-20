@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.4",
   "app_name": "BBK Hardware Bridge",
   "gym_id": 1,
   "gym_name": "BBK Boho Fitness - Main Branch",
@@ -23,8 +23,9 @@
       "ip": "192.168.2.201",
       "port": 4370,
       "timeout": 5,
+      "force_udp": false,
       "auto_reconnect": true,
-      "comment": "ZKTeco fingerprint device IP and port"
+      "comment": "Match FitTrackPro: port 4370, timeout 5. Set force_udp true only if TCP fails."
     },
     "doorlock": {
       "port": "COM7",

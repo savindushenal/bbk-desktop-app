@@ -1,6 +1,6 @@
 {
   "name": "bbk-desktop-app",
-  "version": "1.0.0",
+  "version": "1.0.6",
   "description": "BBK Hardware Bridge - Desktop Application",
   "author": "BBK Boho Fitness",
   "main": "main-hardware-bridge.js",
@@ -9,14 +9,14 @@
     "start:hardware": "electron main-hardware-bridge.js",
     "prestart": "node -e \"console.log('Starting BBK Hardware Bridge...')\"",
     "build": "electron-builder --win --x64",
-    "build:portable": "electron-builder --win portable",
+    "build:portable": "electron-builder --win portable --x64",
     "build-python": "cd python-bridge && pyinstaller --onefile --name bridge-service main.py",
     "package": "node -e \"console.log('Use package-release.bat to create portable package')\"",
     "dist": "electron-builder"
   },
   "dependencies": {
+    "cloudflared": "^0.7.3",
     "electron-log": "^5.4.3",
-    "cloudflared": "^0.7.1",
     "ws": "^8.19.0"
   },
   "devDependencies": {
@@ -27,6 +27,7 @@
     "appId": "com.bbk.hardwarebridge",
     "productName": "BBK Hardware Bridge",
     "copyright": "Copyright © 2026 BBK Boho Fitness",
+    "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -36,8 +37,22 @@
       "main.js",
       "preload.js",
       "renderer/**/*",
+      "resources/icon.ico",
       "config.json",
       "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/cloudflared/bin/**"
+    ],
+    "extraResources": [
+      {
+        "from": "python-bridge/BBK-Bridge.exe",
+        "to": "python-bridge/BBK-Bridge.exe"
+      },
+      {
+        "from": "config.json",
+        "to": "config.json"
+      }
     ],
     "win": {
       "target": [
@@ -72,7 +87,7 @@
       "warningsAsErrors": false
     },
     "portable": {
-      "artifactName": "BBK-Hardware-Bridge-Portable.exe"
+      "artifactName": "BBK-Gym-System-${version}.exe"
     }
   }
 }

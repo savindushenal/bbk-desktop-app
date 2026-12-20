@@ -1,66 +1,81 @@
-"""Create a simple icon file for the application"""
-import struct
+"""Generate resources/icon.ico (16-256 px) and resources/icon.png (512 px) for the BBK app."""
+from pathlib import Path
 
-def create_minimal_ico(filename):
-    """Create a minimal valid 16x16 ICO file"""
-    # ICO header
-    ico_header = struct.pack('<HHH', 0, 1, 1)  # Reserved, Type (1=ICO), Count
-    
-    # Image directory entry (16x16, 32-bit)
-    width, height = 16, 16
-    color_count = 0  # 0 for 32-bit
-    reserved = 0
-    color_planes = 1
-    bits_per_pixel = 32
-    
-    # Create simple blue square with white B
-    pixels = []
-    for y in range(height):
-        for x in range(width):
-            # Blue background
-            b, g, r, a = 185, 128, 41, 255
-            
-            # White 'B' letter (simplified)
-            if 4 <= x <= 11 and 2 <= y <= 13:
-                if x == 4 or (6 <= y <= 7) or y == 2 or y == 13:
-                    b, g, r, a = 255, 255, 255, 255
-                elif x == 11 and (3 <= y <= 6 or 8 <= y <= 12):
-                    b, g, r, a = 255, 255, 255, 255
-                    
-            pixels.append(struct.pack('<BBBB', b, g, r, a))
-    
-    # AND mask (all transparent for 32-bit)
-    and_mask = b'\x00' * ((width + 31) // 32 * 4 * height)
-    
-    # BMP info header
-    bmp_info = struct.pack('<IIIHHIIIIII',
-        40,  # Header size
-        width,
-        height * 2,  # Height is doubled in ICO
-        1,  # Planes
-        bits_per_pixel,
-        0,  # Compression
-        len(pixels) * 4 + len(and_mask),  # Image size
-        0, 0, 0, 0  # Colors
-    )
-    
-    image_data = bmp_info + b''.join(pixels) + and_mask
-    image_size = len(image_data)
-    image_offset = 6 + 16  # ICO header + directory entry
-    
-    directory_entry = struct.pack('<BBBBHHII',
-        width, height, color_count, reserved,
-        color_planes, bits_per_pixel,
-        image_size, image_offset
-    )
-    
-    # Write ICO file
-    with open(filename, 'wb') as f:
-        f.write(ico_header)
-        f.write(directory_entry)
-        f.write(image_data)
-    
-    print(f"Created {filename}")
+from PIL import Image, ImageDraw, ImageFont
 
-if __name__ == '__main__':
-    create_minimal_ico('resources/icon.ico')
+RESOURCES = Path(__file__).resolve().parent / "resources"
+SIZE = 1024
+BG_TOP = (30, 41, 59)
+BG_BOTTOM = (15, 23, 42)
+ACCENT = (249, 115, 22)
+TEXT = (255, 255, 255)
+FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\seguibl.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+]
+
+
+def load_font(px: int) -> ImageFont.FreeTypeFont:
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).exists():
+            return ImageFont.truetype(candidate, px)
+    return ImageFont.load_default(px)
+
+
+def draw_icon() -> Image.Image:
+    img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+
+    gradient = Image.new("RGBA", (SIZE, SIZE))
+    gdraw = ImageDraw.Draw(gradient)
+    for y in range(SIZE):
+        t = y / (SIZE - 1)
+        color = tuple(round(a + (b - a) * t) for a, b in zip(BG_TOP, BG_BOTTOM))
+        gdraw.line([(0, y), (SIZE, y)], fill=color + (255,))
+
+    margin = 40
+    radius = 200
+    mask = Image.new("L", (SIZE, SIZE), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [margin, margin, SIZE - margin, SIZE - margin], radius=radius, fill=255
+    )
+    img.paste(gradient, (0, 0), mask)
+
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle(
+        [margin, margin, SIZE - margin, SIZE - margin],
+        radius=radius,
+        outline=ACCENT,
+        width=36,
+    )
+
+    font = load_font(400)
+    text = "BBK"
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    tw, th = right - left, bottom - top
+    tx = (SIZE - tw) / 2 - left
+    ty = (SIZE - th) / 2 - top - 60
+    draw.text((tx, ty), text, font=font, fill=TEXT)
+
+    bar_w, bar_h = 420, 56
+    bar_y = ty + top + th + 90
+    draw.rounded_rectangle(
+        [(SIZE - bar_w) / 2, bar_y, (SIZE + bar_w) / 2, bar_y + bar_h],
+        radius=bar_h / 2,
+        fill=ACCENT,
+    )
+    return img
+
+
+def main() -> None:
+    RESOURCES.mkdir(exist_ok=True)
+    icon = draw_icon()
+    icon.resize((512, 512), Image.LANCZOS).save(RESOURCES / "icon.png")
+    icon.resize((256, 256), Image.LANCZOS).save(
+        RESOURCES / "icon.ico",
+        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
+    print(f"Wrote {RESOURCES / 'icon.ico'} and {RESOURCES / 'icon.png'}")
+
+
+if __name__ == "__main__":
+    main()

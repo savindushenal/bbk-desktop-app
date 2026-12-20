@@ -1,114 +1,99 @@
 @echo off
-title BBK Hardware Bridge - ONE-CLICK EXE BUILDER
+setlocal EnableExtensions
+title BBK Gym System - Build single EXE
 color 0B
-
-:: Change to script directory
 cd /d "%~dp0"
 
 echo.
-echo ╔══════════════════════════════════════════════════════════╗
-echo ║  BBK HARDWARE BRIDGE - ONE-CLICK EXE BUILDER             ║
-echo ╚══════════════════════════════════════════════════════════╝
+echo ============================================
+echo   BBK Gym System - Build single EXE
+echo ============================================
 echo.
 
-:: Quick check
-where python >nul 2>nul || (echo ERROR: Python not found & pause & exit /b 1)
-
-:: Install PyInstaller if needed
-python -c "import PyInstaller" >nul 2>nul || pip install pyinstaller
-
-echo [1/2] Building Python service to EXE (this may take 2-3 minutes)...
-cd python-bridge
-pyinstaller --onefile --noconsole ^
-  --name "BBK-Bridge" ^
-  --icon=..\resources\icon.ico ^
-  main.py
-
-if %errorlevel% neq 0 (
-    echo [ERROR] Python build failed
-    cd ..
+where node >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Node.js not found. Install it from https://nodejs.org/
     pause
     exit /b 1
 )
 
-cd ..
+if not exist "python-bridge\BBK-Bridge.exe" (
+    echo [ERROR] python-bridge\BBK-Bridge.exe is missing.
+    echo Build it first: cd python-bridge ^&^& pyinstaller BBK-Bridge.spec
+    pause
+    exit /b 1
+)
 
-echo [2/2] Creating portable package...
-mkdir exe-output 2>nul
-mkdir exe-output\logs 2>nul
-copy python-bridge\dist\BBK-Bridge.exe exe-output\ >nul
-copy config.json exe-output\ >nul
+if not exist "node_modules\electron-builder" (
+    echo [1/4] Installing build dependencies...
+    call npm install --no-fund --no-audit
+    if errorlevel 1 (
+        echo [ERROR] npm install failed.
+        pause
+        exit /b 1
+    )
+) else (
+    echo [1/4] Build dependencies: OK
+)
 
-:: Create launcher
-(
-echo @echo off
-echo title BBK Hardware Bridge
-echo echo Starting BBK Hardware Bridge...
-echo start /min "" BBK-Bridge.exe
-echo timeout /t 3 ^>nul
-echo start "" https://bbkdashboard.vercel.app
-echo echo.
-echo echo ✅ BBK Hardware Bridge is running!
-echo echo    Python Bridge: http://localhost:8000
-echo echo    Dashboard: https://bbkdashboard.vercel.app
-echo echo.
-echo echo Press any key to stop...
-echo pause ^>nul
-echo taskkill /F /IM BBK-Bridge.exe ^>nul 2^>nul
-) > exe-output\START.bat
+REM Keep builder cache and temp files on this drive so a full C: drive cannot break the build
+set "ELECTRON_BUILDER_CACHE=%~dp0build-cache"
+set "TEMP=%~dp0build-cache\tmp"
+set "TMP=%TEMP%"
+set "CSC_IDENTITY_AUTO_DISCOVERY=false"
+if not exist "%TEMP%" mkdir "%TEMP%"
 
-:: Create README
-(
-echo ═══════════════════════════════════════════════════
-echo   BBK HARDWARE BRIDGE - PORTABLE EDITION
-echo ═══════════════════════════════════════════════════
-echo.
-echo ⭐ QUICK START:
-echo    1. Edit config.json with your device details
-echo    2. Double-click START.bat
-echo    3. Dashboard opens automatically!
-echo.
-echo 🎯 NO INSTALLATION NEEDED
-echo    Works on any Windows 10/11 PC
-echo    No Node.js or Python required
-echo.
-echo 📋 WHAT'S INCLUDED:
-echo    • BBK-Bridge.exe - Hardware service
-echo    • START.bat - One-click launcher
-echo    • config.json - Configuration file
-echo.
-echo ⚙️  CONFIGURATION:
-echo    Edit config.json to set:
-echo    - ZKTeco device IP address
-echo    - Door lock COM port
-echo.
-echo 📞 SUPPORT:
-echo    Check http://localhost:8000/health when running
-echo.
-echo ═══════════════════════════════════════════════════
-) > exe-output\README.txt
+REM winCodeSign (used to put the icon into the EXE) contains macOS symlinks that Windows
+REM refuses to create without admin / Developer Mode, so extract it without the darwin folder.
+set "WCS_DIR=%ELECTRON_BUILDER_CACHE%\winCodeSign"
+set "WCS=%WCS_DIR%\winCodeSign-2.6.0"
+set "WCS_7Z=%WCS_DIR%\winCodeSign-2.6.0.7z"
+if exist "%WCS%\rcedit-x64.exe" (
+    echo [2/4] Icon tool: OK
+) else (
+    echo [2/4] Preparing icon tool...
+    if not exist "%WCS_DIR%" mkdir "%WCS_DIR%"
+    if not exist "%WCS_7Z%" (
+        powershell -NoProfile -Command "Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z' -OutFile '%WCS_7Z%'"
+    )
+    "node_modules\7zip-bin\win\x64\7za.exe" x -y -bd -bso0 "-xr!darwin" "%WCS_7Z%" "-o%WCS%"
+    if not exist "%WCS%\rcedit-x64.exe" (
+        echo [ERROR] Could not prepare winCodeSign. Check internet connection and retry.
+        pause
+        exit /b 1
+    )
+)
 
-echo.
-echo ╔══════════════════════════════════════════════════════════╗
-echo ║  ✅ BUILD COMPLETE!                                       ║
-echo ╚══════════════════════════════════════════════════════════╝
-echo.
-echo 📦 Output: exe-output\
-echo.
-echo 📁 Files created:
-echo    • BBK-Bridge.exe      (Python service - 30 MB)
-echo    • START.bat           (One-click launcher)
-echo    • config.json         (Configuration)
-echo    • README.txt          (Instructions)
-echo.
-echo 🚀 To deploy:
-echo    1. Copy exe-output folder to any Windows PC
-echo    2. Double-click START.bat
-echo.
-echo 💡 Tip: Rename exe-output to "BBK Hardware Bridge"
-echo         Then ZIP it for easy sharing!
-echo.
+echo [3/4] Building EXE (takes a few minutes)...
+if exist "dist\win-unpacked" rmdir /s /q "dist\win-unpacked"
+call npm run build:portable
+if errorlevel 1 (
+    color 0C
+    echo.
+    echo [ERROR] Build failed. See messages above.
+    pause
+    exit /b 1
+)
 
-explorer exe-output
+set "OUT_EXE="
+for %%F in ("dist\BBK-Gym-System-*.exe") do set "OUT_EXE=%%~fF"
+if not defined OUT_EXE (
+    echo [ERROR] Build finished but no EXE was found in dist\
+    pause
+    exit /b 1
+)
+
+echo [4/4] Done.
 echo.
+echo ============================================
+echo   EXE ready:
+echo   %OUT_EXE%
+echo ============================================
+echo.
+echo Deliver this single file to the gym PC. On first run it creates
+echo config.json and logs\ next to itself - edit config.json there to
+echo set the fingerprint device IP and door lock COM port.
+echo.
+explorer /select,"%OUT_EXE%"
 pause
+endlocal
