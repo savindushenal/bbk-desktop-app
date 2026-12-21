@@ -1,6 +1,6 @@
 {
   "name": "bbk-desktop-app",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "BBK Hardware Bridge - Desktop Application",
   "author": "BBK Boho Fitness",
   "main": "main-hardware-bridge.js",
@@ -34,6 +34,7 @@
     },
     "files": [
       "main-hardware-bridge.js",
+      "media-cache.js",
       "main.js",
       "preload.js",
       "renderer/**/*",

@@ -12,6 +12,10 @@ const log = require('electron-log');
 const net = require('net');
 const https = require('https');
 const http = require('http');
+const mediaCache = require('./media-cache');
+
+// Custom scheme for locally cached member-screen media (must be registered before app is ready)
+mediaCache.registerScheme();
 
 // Read-only files shipped with the app (bridge EXE, default config)
 const BUNDLED_DIR = app.isPackaged ? process.resourcesPath : __dirname;
@@ -1846,6 +1850,11 @@ ipcMain.handle('get-hardware-status', async (event) => {
   };
 });
 
+// Member screen: download promotional media once and serve from disk
+ipcMain.handle('media:sync', async (event, list) => {
+  return mediaCache.syncMedia(list);
+});
+
 ipcMain.handle('retry-hardware', async () => {
   return await retryHardwareConnection();
 });
@@ -1867,6 +1876,9 @@ app.on('second-instance', () => {
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
   log.info('App ready, initializing...');
+
+  // Serve cached promotional media (bbk-media://) to the member screen
+  mediaCache.registerProtocolHandler();
   
   // Load config
   loadConfig();

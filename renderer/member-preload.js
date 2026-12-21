@@ -22,6 +22,9 @@ contextBridge.exposeInMainWorld('memberScreen', {
     }
   },
   
+  // Download promotional media once to disk; resolves to { [id]: 'bbk-media://local/<file>' }
+  syncMedia: (list) => ipcRenderer.invoke('media:sync', list),
+
   removeListener: (channel, callback) => {
     ipcRenderer.removeListener(channel, callback);
   }
